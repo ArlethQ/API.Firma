@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
@@ -14,6 +15,10 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
+using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.Tokens;
+using UglyToad.PdfPig.Writer;
+using ParsedPdf = UglyToad.PdfPig.PdfDocument;
 
 namespace API.Firma.Tests;
 
@@ -91,6 +96,100 @@ public sealed class PdfStampServiceTests
             Assert.All(validation.Firmas, signature => Assert.True(signature.IntegridadValida));
             previous = result.Pdf;
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StampAsync_PreservesFieldsAndAppearancesFromHybridRevision(bool multiplePlacements)
+    {
+        var service = CreateService();
+        var first = await service.StampAsync(CreateRequest(CreatePdf()), CancellationToken.None);
+        var hybrid = AddHybridRevision(first.Pdf);
+        var result = await service.StampAsync(CreateRequest(hybrid, positions: multiplePlacements
+            ? "[{\"pagina\":1,\"xMm\":10,\"yMm\":55,\"anchoMm\":100},{\"pagina\":1,\"xMm\":10,\"yMm\":100,\"anchoMm\":100}]"
+            : null), CancellationToken.None);
+        Assert.True(result.Pdf.AsSpan().StartsWith(hybrid));
+
+        using var updated = ParsedPdf.Open(result.Pdf);
+        var formReference = Assert.IsType<IndirectReferenceToken>(updated.Structure.Catalog.CatalogDictionary.Data["AcroForm"]);
+        var form = Assert.IsType<DictionaryToken>(updated.Structure.GetObject(formReference.Data).Data);
+        var fields = Assert.IsType<ArrayToken>(form.Data["Fields"]);
+        var annotations = Assert.IsType<ArrayToken>(updated.GetPage(1).Dictionary.Data["Annots"]);
+        Assert.Equal(3, fields.Data.Count);
+        Assert.Equal(multiplePlacements ? 5 : 3, annotations.Data.Count);
+        Assert.Equal(fields.Data.Take(2).ToArray(), annotations.Data.Take(2).ToArray());
+        var widget = Assert.IsType<IndirectReferenceToken>(fields.Data[1]);
+        var widgetBody = Assert.IsType<DictionaryToken>(updated.Structure.GetObject(widget.Data).Data);
+        Assert.Equal("FirmaExterna", Assert.IsType<StringToken>(widgetBody.Data["T"]).Data);
+        Assert.Contains("AP", widgetBody.Data.Keys);
+        Assert.Contains("AP", Assert.IsType<DictionaryToken>(updated.Structure.GetObject(
+            Assert.IsType<IndirectReferenceToken>(annotations.Data[0]).Data).Data).Data.Keys);
+
+        using var trustStore = new UanatacaTrustStore(NullLogger<UanatacaTrustStore>.Instance);
+        var verifier = new PdfSignatureValidationService(NullLogger<PdfSignatureValidationService>.Instance, trustStore);
+        var validation = await verifier.ValidateAsync(
+            CreateFormFile(result.Pdf, "pdf", "hibrido.pdf", "application/pdf"), CancellationToken.None);
+        Assert.Equal(2, validation.Firmas.Count);
+        Assert.All(validation.Firmas, signature => Assert.True(signature.IntegridadValida));
+    }
+
+    private static byte[] AddHybridRevision(byte[] signed)
+    {
+        using var document = ParsedPdf.Open(signed);
+        var root = document.Structure.Trailer.Root;
+        var page = document.Structure.CrossReferenceTable.ObjectOffsets.Keys.Single(id =>
+            document.Structure.GetObject(id).Data is DictionaryToken dictionary &&
+            dictionary.Data.TryGetValue("Type", out var type) && NameToken.Page.Equals(type));
+        var pageDictionary = document.GetPage(1).Dictionary;
+        var existing = Assert.IsType<IndirectReferenceToken>(Assert.IsType<ArrayToken>(pageDictionary.Data["Annots"]).Data[0]);
+        var widget = Assert.IsType<DictionaryToken>(document.Structure.GetObject(existing.Data).Data);
+        var number = checked((int)document.Structure.Trailer.Size);
+        var formNumber = number++;
+        var widgetNumber = number++;
+        var streamNumber = number++;
+        var xrefNumber = number++;
+        var fields = new ArrayToken([existing, new IndirectReferenceToken(new IndirectReference(widgetNumber, 0))]);
+        var writer = new TokenWriter();
+        using var compressedBody = new MemoryStream();
+        var indexes = new StringBuilder();
+        void AddObject(long id, IToken body)
+        {
+            indexes.Append(CultureInfo.InvariantCulture, $"{id} {compressedBody.Length} ");
+            writer.WriteToken(body, compressedBody);
+            compressedBody.WriteByte((byte)'\n');
+        }
+        AddObject(page.ObjectNumber, pageDictionary.With("Annots", fields));
+        AddObject(formNumber, new DictionaryToken(new Dictionary<NameToken, IToken>()).With("Fields", fields));
+        AddObject(widgetNumber, widget.Without("V").With("T", new StringToken("FirmaExterna")));
+
+        // This writer emits an unfiltered object stream. The current page and
+        // form are reachable only through the hybrid trailer's /XRefStm.
+        using var output = new MemoryStream();
+        output.Write(signed);
+        void Text(string value) => output.Write(Encoding.ASCII.GetBytes(value));
+        Text("\n");
+        var catalogOffset = output.Position;
+        Text($"{root.ObjectNumber} {root.Generation} obj\n");
+        writer.WriteToken(document.Structure.Catalog.CatalogDictionary.With("AcroForm",
+            new IndirectReferenceToken(new IndirectReference(formNumber, 0))), output);
+        Text("\nendobj\n");
+        var streamOffset = output.Position;
+        Text($"{streamNumber} 0 obj\n<< /Type /ObjStm /N 3 /First {indexes.Length} /Length {indexes.Length + compressedBody.Length} >>\nstream\n");
+        Text(indexes.ToString());
+        compressedBody.WriteTo(output);
+        Text("\nendstream\nendobj\n");
+        var xrefStreamOffset = output.Position;
+        Text($"{xrefNumber} 0 obj\n<< /Type /XRef /Size {number} /W [1 4 1] /Index [{page.ObjectNumber} 1 {formNumber} 2] /Length 18 >>\nstream\n");
+        for (byte index = 0; index < 3; index++)
+            output.Write([2, (byte)(streamNumber >> 24), (byte)(streamNumber >> 16), (byte)(streamNumber >> 8), (byte)streamNumber, index]);
+        Text("\nendstream\nendobj\n");
+        var xrefOffset = output.Position;
+        var previous = Regex.Matches(Encoding.Latin1.GetString(signed), @"startxref\s+(\d+)")[^1].Groups[1].Value;
+        Text($"xref\n{root.ObjectNumber} 1\n{catalogOffset:D10} {root.Generation:D5} n \n{streamNumber} 2\n");
+        Text($"{streamOffset:D10} 00000 n \n{xrefStreamOffset:D10} 00000 n \n");
+        Text($"trailer\n<< /Size {number} /Root {root.ObjectNumber} {root.Generation} R /Prev {previous} /XRefStm {xrefStreamOffset} >>\nstartxref\n{xrefOffset}\n%%EOF\n");
+        return output.ToArray();
     }
 
     [Fact]

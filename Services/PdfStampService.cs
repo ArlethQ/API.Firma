@@ -74,7 +74,6 @@ public sealed class PdfStampService(
         var originalHash = Convert.ToHexString(SHA256.HashData(originalBytes));
         var pdfBytesForStamp = originalBytes;
         var pdfWasNormalized = false;
-        var usePdfSharpIncrementalFallback = false;
         logger.LogInformation(
             "PDF leído y validado en memoria: {PdfBytes} bytes; SHA-256 {PdfSha256}; cabecera {PdfHeader}; etapa {ElapsedMs} ms",
             originalBytes.Length,
@@ -90,70 +89,51 @@ public sealed class PdfStampService(
                 diagnosticCode: "PDF_ENCRYPTED");
         }
 
+        IncrementalPdfStructure structure;
         try
         {
-            IncrementalPdfSignatureAppender.ValidateInput(originalBytes, placements[0].Pagina);
+            structure = IncrementalPdfStructure.Load(originalBytes, placements);
+        }
+        catch (StampValidationException)
+        {
+            throw;
         }
         catch (Exception exception)
         {
-            if (ContainsDigitalSignature(originalBytes, inspectPdfStructure: true))
+            // Avoid re-saving an unreadable hybrid or signed PDF: either may
+            // have signatures or annotations stored only in compressed objects.
+            var hasHybridReferences = originalBytes.AsSpan().IndexOf("/XRefStm"u8) >= 0;
+            if (hasHybridReferences || ContainsDigitalSignature(originalBytes, inspectPdfStructure: true))
             {
-                try
-                {
-                    IncrementalPdfSignatureAppender.ValidatePdfSharpInput(
-                        originalBytes,
-                        placements);
-                    usePdfSharpIncrementalFallback = true;
-                    logger.LogWarning(
-                        exception,
-                        "El PDF firmado usa xref/object streams u otra estructura no textual; se conservarán sus bytes y se agregará una revisión incremental compatible.");
-                }
-                catch (Exception parsedStructureException)
-                {
-                    var validationException = new StampValidationException(
-                        "pdf",
-                        "El PDF firmado usa una estructura que no puede modificarse conservando sus firmas.",
-                        parsedStructureException,
-                        diagnosticCode: "PDF_SIGNED_STRUCTURE_UNSUPPORTED");
-                    await PersistPdfErrorAsync(
-                        request,
-                        originalBytes,
-                        "validar estructura firmada",
-                        validationException);
-                    throw validationException;
-                }
+                var validationException = new StampValidationException(
+                    "pdf", "No se pudo leer la revisión vigente del PDF para conservar sus firmas y anotaciones.",
+                    exception, diagnosticCode: "PDF_SIGNED_STRUCTURE_UNSUPPORTED");
+                await PersistPdfErrorAsync(request, originalBytes, "validar estructura firmada", validationException);
+                throw validationException;
             }
-            else
+
+            try
             {
-                try
-                {
-                    pdfBytesForStamp = NormalizePdf(originalBytes);
-                    IncrementalPdfSignatureAppender.ValidateInput(
-                        pdfBytesForStamp,
-                        placements[0].Pagina);
-                    pdfWasNormalized = true;
-                    logger.LogWarning(
-                        exception,
-                        "El PDF original requiere normalización antes de la estampación: {OriginalBytes} bytes; PDF normalizado {NormalizedBytes} bytes",
-                        originalBytes.Length,
-                        pdfBytesForStamp.Length);
-                }
-                catch (Exception normalizationException)
-                {
-                    var validationException = new StampValidationException(
-                        "pdf",
-                        "El PDF no tiene una estructura compatible para ser modificado.",
-                        normalizationException,
-                        diagnosticCode: "PDF_STRUCTURE_UNSUPPORTED");
-                    await PersistPdfErrorAsync(
-                        request,
-                        originalBytes,
-                        "normalizar PDF",
-                        validationException);
-                    throw validationException;
-                }
+                pdfBytesForStamp = NormalizePdf(originalBytes);
+                structure = IncrementalPdfStructure.Load(pdfBytesForStamp, placements);
+                pdfWasNormalized = true;
+                logger.LogWarning(exception, "El PDF original requirió normalización antes de agregar la primera firma.");
+            }
+            catch (StampValidationException)
+            {
+                throw;
+            }
+            catch (Exception normalizationException)
+            {
+                var validationException = new StampValidationException(
+                    "pdf", "El PDF no tiene una estructura compatible para ser modificado.",
+                    normalizationException, diagnosticCode: "PDF_STRUCTURE_UNSUPPORTED");
+                await PersistPdfErrorAsync(request, originalBytes, "normalizar PDF", validationException);
+                throw validationException;
             }
         }
+
+        using var pdfStructure = structure;
 
         await using var certificateStream = request.Certificado.OpenReadStream();
         using var certificateInput = new MemoryStream();
@@ -263,7 +243,7 @@ public sealed class PdfStampService(
                 request.Ubicacion,
                 timestampService,
                 cancellationToken,
-                usePdfSharpIncrementalFallback);
+                pdfStructure);
             var outputHash = Convert.ToHexString(SHA256.HashData(outputBytes));
             logger.LogInformation(
                 "PDF estampado y firmado incrementalmente en {ElapsedMs} ms: entrada {InputBytes} bytes; normalizado {PdfWasNormalized}; salida {OutputBytes} bytes; diferencia {SizeDelta} bytes; SHA-256 salida {OutputSha256}; certificado {Thumbprint}; contiene ByteRange {HasByteRange}; contiene filtro Adobe.PPKLite {HasAdobeFilter}",
