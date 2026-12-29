@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using API.Firma.Models;
 using API.Firma.Services;
 using Microsoft.AspNetCore.Mvc;
@@ -56,6 +58,72 @@ public sealed class DocumentsController(
             ModelState.AddModelError(exception.Field, exception.Message);
             return ApiValidationProblemFactory.Create(HttpContext, ModelState, exception);
         }
+    }
+
+    /// <summary>Valida un certificado X.509 público en la fecha actual.</summary>
+    /// <remarks>No recibe P12/PFX, contraseña ni PDF. No demuestra posesión de la clave privada.</remarks>
+    [HttpPost("validar-certificado")]
+    [Consumes("multipart/form-data")]
+    [Produces("application/json")]
+    [ProducesResponseType<CertificateValidationResult>(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status413PayloadTooLarge)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    [RequestFormLimits(MultipartBodyLengthLimit = 512 * 1024)]
+    [RequestSizeLimit(512 * 1024)]
+    public async Task<IActionResult> ValidateCertificate(
+        [FromForm] ValidatePublicCertificateRequest request,
+        CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        Response.Headers["X-Request-ID"] = HttpContext.TraceIdentifier;
+        var intermediates = new X509Certificate2Collection();
+        try
+        {
+            if ((request.Cadena?.Count ?? 0) > 8) return BadRequest(new { codigo = "CERTIFICADO_INVALIDO" });
+            using var leaf = await ReadPublicCertificateAsync(request.Certificado, cancellationToken);
+            foreach (var file in request.Cadena ?? [])
+            {
+                var intermediate = await ReadPublicCertificateAsync(file, cancellationToken);
+                if (!intermediate.Extensions.OfType<X509BasicConstraintsExtension>().Any(e => e.CertificateAuthority))
+                {
+                    intermediate.Dispose();
+                    return BadRequest(new { codigo = "CERTIFICADO_INVALIDO" });
+                }
+                // Caller-supplied certificates are never trust anchors.
+                intermediates.Add(intermediate);
+            }
+            return Ok(signatureValidationService.ValidateCertificate(leaf, intermediates));
+        }
+        catch (CryptographicException)
+        {
+            return BadRequest(new { codigo = "CERTIFICADO_INVALIDO" });
+        }
+        finally { foreach (var cert in intermediates) cert.Dispose(); }
+    }
+
+    private static async Task<X509Certificate2> ReadPublicCertificateAsync(IFormFile file, CancellationToken cancellationToken)
+    {
+        if (file is null || file.Length is <= 0 or > 32 * 1024)
+            throw new CryptographicException("Formato no permitido.");
+        using var buffer = new MemoryStream();
+        await file.CopyToAsync(buffer, cancellationToken);
+        var der = buffer.ToArray();
+        try
+        {
+            if (X509Certificate2.GetCertContentType(der) != X509ContentType.Cert)
+                throw new CryptographicException("Formato no permitido.");
+            var cert = X509CertificateLoader.LoadCertificate(der);
+            if (cert.HasPrivateKey || !cert.RawData.AsSpan().SequenceEqual(der))
+            {
+                cert.Dispose();
+                throw new CryptographicException("Formato no permitido.");
+            }
+            return cert;
+        }
+        finally { CryptographicOperations.ZeroMemory(der); }
     }
 
     /// <summary>

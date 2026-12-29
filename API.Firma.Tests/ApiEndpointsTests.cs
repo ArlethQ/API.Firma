@@ -459,6 +459,64 @@ public sealed class ApiEndpointsTests : IDisposable
         Assert.Equal(HttpStatusCode.BadRequest, invalidResponse.StatusCode);
     }
 
+    [Theory]
+    [InlineData(-30, -1, "CERTIFICADO_VENCIDO")]
+    [InlineData(1, 30, "CERTIFICADO_AUN_NO_VIGENTE")]
+    [InlineData(-1, 30, "CADENA_NO_CONFIABLE")]
+    public async Task PublicCertificate_UsesSharedValidation(int from, int until, string code)
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=Prueba", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(from), DateTimeOffset.UtcNow.AddDays(until));
+        using var content = new MultipartFormDataContent();
+        content.Add(new ByteArrayContent(cert.Export(X509ContentType.Cert)), "certificado", "prueba.cer");
+        using var client = CreateClient();
+        client.DefaultRequestHeaders.Add("X-API-Key", ApiKey);
+        using var response = await client.PostAsync("/api/documentos/validar-certificado", content);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+        Assert.False(json.RootElement.GetProperty("valido").GetBoolean());
+        Assert.Equal(code, json.RootElement.GetProperty("codigo").GetString());
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.True(response.Headers.Contains("X-Request-ID"));
+        Assert.True(json.RootElement.TryGetProperty("validoHasta", out _));
+    }
+
+    [Fact]
+    public async Task PublicCertificate_RejectsPfxEvenWhenAuthenticated()
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=Prueba", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        using var content = new MultipartFormDataContent();
+        content.Add(new ByteArrayContent(cert.Export(X509ContentType.Pfx, CertificatePassword)), "certificado", "prueba.pfx");
+        using var client = CreateClient();
+        client.DefaultRequestHeaders.Add("X-API-Key", ApiKey);
+        using var response = await client.PostAsync("/api/documentos/validar-certificado", content);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PublicCertificate_RequiresApiKey()
+    {
+        using var content = new MultipartFormDataContent();
+        content.Add(new ByteArrayContent([1, 2, 3]), "certificado", "prueba.cer");
+        using var client = CreateClient();
+        using var response = await client.PostAsync("/api/documentos/validar-certificado", content);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(true, true, false, true, "CERTIFICADO_VALIDO")]
+    [InlineData(true, false, true, false, "CERTIFICADO_REVOCADO")]
+    [InlineData(true, false, false, false, "REVOCACION_NO_COMPROBADA")]
+    [InlineData(false, false, false, false, "CADENA_NO_CONFIABLE")]
+    [InlineData(true, false, false, true, "CADENA_NO_CONFIABLE")]
+    public void PublicCertificate_ClassifiesChainFailClosed(bool trusted, bool online, bool revoked, bool revocation, string code)
+    {
+        Assert.Equal(code, PdfSignatureValidationService.ClassifyCertificateChain(trusted, online, revoked, revocation));
+    }
+
     public void Dispose() => factory.Dispose();
 
     private sealed class FailingStampLogger(Exception failure) : ILogger<PdfStampService>

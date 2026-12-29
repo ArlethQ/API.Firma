@@ -84,6 +84,30 @@ public sealed class PdfSignatureValidationService(
         return result;
     }
 
+    // Same trust store and online validation as signed PDFs.
+    public CertificateValidationResult ValidateCertificate(
+        X509Certificate2 certificate, X509Certificate2Collection intermediates)
+    {
+        var now = DateTime.UtcNow;
+        var hasta = certificate.NotAfter.ToUniversalTime();
+        CertificateValidationResult Result(string code) =>
+            new(code == "CERTIFICADO_VALIDO", code, hasta);
+        if (certificate.Extensions.OfType<X509BasicConstraintsExtension>().Any(e => e.CertificateAuthority)
+            || certificate.Extensions.OfType<X509KeyUsageExtension>().Any(e =>
+                (e.KeyUsages & (X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation)) == 0))
+            return Result("CERTIFICADO_INVALIDO");
+        if (now > hasta) return Result("CERTIFICADO_VENCIDO");
+        if (now < certificate.NotBefore.ToUniversalTime()) return Result("CERTIFICADO_AUN_NO_VIGENTE");
+        var chain = ValidateChain(certificate, intermediates, now, requireTimestampingEku: false);
+        return Result(ClassifyCertificateChain(chain.Trusted, chain.OnlineValid, chain.Revoked, chain.RevocationValid));
+    }
+
+    internal static string ClassifyCertificateChain(bool trusted, bool onlineValid, bool revoked, bool revocationValid) =>
+        revoked ? "CERTIFICADO_REVOCADO" :
+        !trusted ? "CADENA_NO_CONFIABLE" :
+        !revocationValid ? "REVOCACION_NO_COMPROBADA" :
+        !onlineValid ? "CADENA_NO_CONFIABLE" : "CERTIFICADO_VALIDO";
+
     private static long GetRevisionEnd(Match match) =>
         long.Parse(match.Groups[3].Value) + long.Parse(match.Groups[4].Value);
 
@@ -162,6 +186,8 @@ public sealed class PdfSignatureValidationService(
                         requireTimestampingEku: false);
                     var signatureValid = certificateCurrent
                         && chain.Trusted
+                        && chain.OnlineValid
+                        && chain.RevocationValid
                         && !chain.Revoked
                         && (!timestamp.Present || timestamp.Valid != false);
 
@@ -169,7 +195,7 @@ public sealed class PdfSignatureValidationService(
                         signatureValid,
                         true,
                         certificateCurrent,
-                        chain.Trusted,
+                        chain.Trusted && (chain.OnlineValid || !chain.RevocationValid),
                         chain.RevocationValid,
                         chain.RevocationStatus,
                         revisionEnd == pdf.Length,
@@ -257,7 +283,7 @@ public sealed class PdfSignatureValidationService(
                 : "El certificado no está vigente y no tiene un sello de tiempo RFC 3161 válido.";
         }
 
-        if (!chain.Trusted || chain.Revoked)
+        if (!chain.Trusted || !chain.OnlineValid || !chain.RevocationValid || chain.Revoked)
         {
             return chain.Error
                 ?? "No fue posible validar completamente la cadena del certificado.";
@@ -392,7 +418,7 @@ public sealed class PdfSignatureValidationService(
                     authorityChain.Error);
             }
 
-            if (!authorityChain.Trusted)
+            if (!authorityChain.Trusted || !authorityChain.OnlineValid)
             {
                 return new TimestampValidation(
                     true,
